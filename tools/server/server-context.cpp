@@ -70,18 +70,6 @@ static common_speculative_output_limits server_output_limits(const common_params
 }
 
 // a checkpoint restore dropped tokens the target had accepted - re-accept them rather than verify again
-// true for rerankers whose pooling reads a document marker as well as the last token, so the whole
-// pair has to be in one ubatch
-static bool server_rerank_reads_doc_token(const llama_model * model) {
-    char arch[64];
-    char val[32];
-    if (llama_model_meta_val_str(model, "general.architecture", arch, sizeof(arch)) < 0) {
-        return false;
-    }
-    const std::string key = std::string(arch) + ".rerank.doc_token_id";
-    return llama_model_meta_val_str(model, key.c_str(), val, sizeof(val)) >= 0;
-}
-
 static std::vector<llama_token> server_accept_replay(
         common_sampler * smpl,
         llama_context * ctx,
@@ -546,10 +534,9 @@ struct server_slot {
         if (pooling == LLAMA_POOLING_TYPE_LAST) {
             return true;
         }
-        // causal rerankers read the last token and have a KV cache, so they can also be chunked/split -
-        // unless the score also reads a document marker earlier in the prompt (jina-reranker-v3)
+        // causal rerankers read the last token and have a KV cache, so they can also be chunked/split.
         if (pooling == LLAMA_POOLING_TYPE_RANK && llama_get_causal_attn(ctx_tgt)) {
-            return !server_rerank_reads_doc_token(llama_get_model(ctx_tgt));
+            return true;
         }
         // a decision task reads its outputs from the last batch
         if (task->type == SERVER_TASK_TYPE_DECISION) {
@@ -1263,7 +1250,9 @@ private:
 
         const bool has_mmproj = !params.mmproj.path.empty();
         const bool has_draft = params.speculative.has_dft();
-        const bool spec_mtp = params_base.speculative.has_mtp();
+        const bool spec_mtp = std::find(params_base.speculative.types.begin(),
+                                        params_base.speculative.types.end(),
+                                        COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params_base.speculative.types.end();
         const bool has_spec = has_draft || spec_mtp;
 
         if (callback_state) {
@@ -2719,25 +2708,9 @@ private:
         return true;
     }
 
-    // whether the memory state is valid only at its exact final position (hybrid/recurrent),
-    // as opposed to a range of positions (SWA)
-    bool ctx_tgt_state_exact() const {
-        return ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
-               ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS;
-    }
-
     // n_tokens_cur: the number of tokens added to the batch for the current slot
     void create_checkpoint(server_slot & slot, const int64_t n_tokens_cur, llama_pos pos_min, llama_pos pos_max) {
         const int id_task = slot.task->id;
-
-        // an equivalent checkpoint already exists (e.g. it was just restored)
-        if (!slot.prompt.checkpoints.empty() &&
-                slot.prompt.checkpoints.back().n_tokens == slot.prompt.n_tokens() - n_tokens_cur &&
-                slot.prompt.checkpoints.back().pos_max == pos_max) {
-            // adopt the checkpoint so the min-step eviction below does not erase it
-            slot.prompt.checkpoints.back().id_task = id_task;
-            return;
-        }
 
         // evict checkpoints within min-step of a previous checkpoint, unless they were
         // created by the current task
@@ -2788,13 +2761,8 @@ private:
         cur.id_task = id_task;
 
         // [TAG_CHECKPOINTS_FIX_POS_MIN]
-        // the state of hybrid/recurrent memory is valid only at its exact final position
-        // TODO: for SWA models the saved range can still claim more than it actually covers:
-        //       https://github.com/ggml-org/llama.cpp/pull/24411#issuecomment-4677983225
-        if (ctx_tgt_state_exact()) {
-            pos_min = pos_max;
-        }
-
+        // TODO: here we incorrectly deterimne that the saved checkpoint data covers the [pos_min, pos_max] range
+        //       this is not true for SWA models: https://github.com/ggml-org/llama.cpp/pull/24411#issuecomment-4677983225
         cur.update_pos(slot.prompt.n_tokens() - n_tokens_cur, pos_min, pos_max);
 
         cur.update_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
@@ -3912,7 +3880,7 @@ private:
                                 llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), slot.id));
 
                         if (use_ckpt_dft) {
-                            slot.spec_ckpt.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY | LLAMA_STATE_SEQ_FLAGS_ON_DEVICE);
+                            slot.spec_ckpt.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
                         }
 
                         slot.spec_prompt = slot.prompt.tokens.get_text_tokens();
@@ -3956,7 +3924,7 @@ private:
 
             if (ctx_dft) {
                 if (use_ckpt_dft) {
-                    GGML_ASSERT(ckpt.load_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY | LLAMA_STATE_SEQ_FLAGS_ON_DEVICE));
+                    GGML_ASSERT(ckpt.load_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
                 }
 
                 if (!llama_memory_seq_rm(llama_get_memory(ctx_dft), slot.id, ckpt.pos_max + 1, -1)) {
@@ -3975,7 +3943,7 @@ private:
                 if (use_ckpt_tgt) {
                     //const int64_t t_start = ggml_time_us();
 
-                    ckpt.update_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY | LLAMA_STATE_SEQ_FLAGS_ON_DEVICE);
+                    ckpt.update_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
 
                     //const int64_t t_total = ggml_time_us() - t_start;
                     //printf("checkpoint total: %f ms\n", t_total / 1000.0);
@@ -3987,7 +3955,7 @@ private:
                 }
 
                 if (use_ckpt_dft) {
-                    ckpt.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY | LLAMA_STATE_SEQ_FLAGS_ON_DEVICE);
+                    ckpt.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
                 }
             }
         });
@@ -4216,9 +4184,6 @@ private:
 
                             llama_pos pos_next = slot.prompt.tokens.pos_next(n_past);
 
-                            // pos_next can be reduced below by a checkpoint restore - remember the
-                            // divergence point for the checkpoint invalidation
-                            const llama_pos pos_next_lcp = pos_next;
                             // number of cached tokens shared with the new prompt, before any checkpoint is restored
                             const int n_prefix = n_past;
 
@@ -4307,15 +4272,7 @@ private:
                             }
 
                             {
-                                // erase any checkpoints that cover diverged content - once the new
-                                // tokens are decoded, their staleness would become undetectable
-                                const llama_pos pos_stale = std::min(pos_next_lcp, slot.task->tokens.pos_next());
-
-                                // an exact checkpoint at the divergence position irreversibly contains
-                                // the diverged token, while a range (SWA) checkpoint gets that entry
-                                // overwritten when decoding resumes from it
-                                const llama_pos pos_stale_min = ctx_tgt_state_exact() ? pos_stale : pos_stale + 1;
-
+                                // erase any checkpoints with pos_max > pos_next, or that cover tokens not shared with the new prompt
                                 for (auto it = slot.prompt.checkpoints.begin(); it != slot.prompt.checkpoints.end();) {
                                     const auto & cur = **it;
                                     if (cur.pos_max > pos_next || cur.n_tokens > n_prefix) {
@@ -4989,12 +4946,7 @@ private:
                             SLT_INF(slot, "accepted %2zu/%2zu draft tokens (restore checkpoint)\n", accepted.size() - 1, slot.spec_draft.size());
                         }
 
-                        // partial acceptance is not supported by the context -> truncate the draft and restore the state.
-                        // the accepted prefix is not committed here: it is replayed and re-verified next round, whose
-                        // accept() would carry the stale draft count of this round. report the partial acceptance now
-                        // via accept_partial - only the adaptive MTP controller consumes it
-                        common_speculative_accept_partial(spec.get(), slot.id, accepted.size() - 1);
-
+                        // partial acceptance is not supported by the context -> truncate the draft and restore the state
                         slot.spec_is_replay = true;
                         slot.spec_draft = std::move(accepted);
 
@@ -5002,10 +4954,10 @@ private:
 
                         SLT_DBG(slot, "restoring speculative checkpoint (pos_min = %d, pos_max = %d, size = %zu)\n", ckpt.pos_min, ckpt.pos_max, ckpt.size());
 
-                        GGML_ASSERT(ckpt.load_tgt(slot.ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY | LLAMA_STATE_SEQ_FLAGS_ON_DEVICE));
+                        GGML_ASSERT(ckpt.load_tgt(slot.ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
 
                         if (slot.ctx_dft) {
-                            GGML_ASSERT(ckpt.load_dft(slot.ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY | LLAMA_STATE_SEQ_FLAGS_ON_DEVICE));
+                            GGML_ASSERT(ckpt.load_dft(slot.ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
                         }
 
                         slot.mem.seq_rm(slot.id, ckpt.pos_max + 1, -1);
