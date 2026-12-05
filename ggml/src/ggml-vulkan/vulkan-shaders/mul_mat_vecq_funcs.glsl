@@ -746,7 +746,9 @@ FLOAT_TYPE dot_a_tile(const a_tile t) {
 #endif
 
 // Non-hoisted path (legacy 4/8-bit types): reproduce the base per-column
-// load+dot without an indexed a_tile array.
+// load+dot without an indexed a_tile array. The ROCmFPx types define their own above.
+#if !defined(DATA_A_ROCMFP4) && !defined(DATA_A_ROCMFP4_FAST) && !defined(DATA_A_ROCMFPX_FP8)
 FLOAT_TYPE mmvq_dot_product(const uint ib_a, const uint iqs) {
     return dot_a_tile(load_a_tile(ib_a, iqs));
 }
+#endif
