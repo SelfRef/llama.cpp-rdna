@@ -31,18 +31,18 @@ coopmat1 MMQ for RDNA3, merged on 2026-09-24). When it does, this fork should sh
 ## What branch `rdna` carries
 
 Base: `LaurentZuijdwijk/llama.cpp` @ `11bfe8a6` (upstream `0190529e`, 2026-08-30) — the ROCmFPx
-formats, the batch-3..8 mat-vec path, `--spec-draft-adaptive`, and the RADV ≥ 25.3 coopmat LDS pad
-gate — and, since 2026-09-18, **upstream master itself** (last merged 2026-10-31, `0138937e`): the re-port is complete, the fork is no longer behind.
-On top of upstream there are five carried patches (the swiglu fusion was dropped once upstream's #27220
-superseded it) plus the fork's own ROCmFPx type plumbing, its delta-net concat-transpose kernel, and the
-UMA readback guard:
+formats, the batch-3..8 mat-vec path, and the RADV ≥ 25.3 coopmat LDS pad
+gate — and, since 2026-09-18, **upstream master itself** (last merged 2026-12-05, `7258196b`): the re-port is complete, the fork is no longer behind.
+On top of upstream there is one carried patch (the others, and the swiglu fusion, were dropped once
+upstream replaced them; the 2026-12-06 round lists them) plus the fork's own ROCmFPx type plumbing and
+the UMA readback guard:
 
 | # | Patch | Author | Why it is here |
 |---|---|---|---|
-| 1 | `vulkan: hoist the coopmat1 FA P-fragment load out of the hsv_tile loop` | Nathan Wilson | coopmat1 flash-attention is the path RDNA3 actually takes; upstream form open as [#31197](https://github.com/ggml-org/llama.cpp/pull/31197) (with 2), drop both when it lands |
-| 2 | `vulkan: store coopmat1 FA Psh query-major so the GEMM2 A load vectorizes` | Nathan Wilson | same |
-| 3 | `vulkan: pin a 32-wide subgroup for coopmat1 FA where narrowing is free` | Nathan Wilson | same |
-| 5 | `server: keep speculative checkpoints on device` | Gaetan Puleo | MTP speculative decoding is on for every model we run |
+| 1 | ~~`vulkan: hoist the coopmat1 FA P-fragment load out of the hsv_tile loop`~~ | Nathan Wilson | dropped 2026-12-06, upstream's version is in the base |
+| 2 | ~~`vulkan: store coopmat1 FA Psh query-major so the GEMM2 A load vectorizes`~~ | Nathan Wilson | dropped 2026-12-06, upstream's version is in the base |
+| 3 | ~~`vulkan: pin a 32-wide subgroup for coopmat1 FA where narrowing is free`~~ | Nathan Wilson | dropped 2026-12-06, upstream's version is in the base |
+| 5 | ~~`server: keep speculative checkpoints on device`~~ | Gaetan Puleo | dropped 2026-12-06, upstream's version is in the base |
 | 6 | `llama: opt-in KV cache row padding to defeat power-of-2 channel aliasing` | Nathan Wilson | **opt-in, off by default** (`LLAMA_KV_ROW_PAD`); measured null on gfx1100, kept as a knob for gfx1151 |
 
 Every one of them is in the measured set below. **Nothing goes on this branch on inspection alone**
@@ -478,6 +478,30 @@ first, then candidate / reference / candidate at `--repeat 3` for depth):
 | same, after | 176.2 | 212.8 | — | — | moves (#29882); draft acceptance 55 / 77 % vs 49 / 71 %, so the gain comes from the new greedy text, not from kernel speed |
 | Qwen3.5-9B UD-Q4_K_XL (on the 7900 XTX), before | 105.2 | 105.2 | — | — | — |
 | same, after | 105.1 | 105.0 | — | — | prose and json move (#29882), image QA identical (100 %) |
+
+## Maintenance round 2026-12-06
+
+Base moved to upstream master `7258196b` (2026-12-05), 998 commits since `0138937e`, to run **Qwen4-35B-A3B**
+(upstream #33626, `qwen4exp` graph: Gated DeltaNet + Qwen Sparse Attention blocks, hyper-connection residuals,
+MTP head, engram table read lazily from disk). The merge was larger than a usual round and upstream's
+side won wherever it had rewritten something the fork also touched:
+
+| what | outcome |
+|---|---|
+| adaptive MTP draft depth (#27210, `draft-mtp-adaptive`, `--spec-draft-adaptive`) | **dropped**: upstream reworked the MTP drafter (device-resident hidden rows, DFlash2, LiliCorr, state get/set) and the patch would have had to be re-ported on top. Plain `draft-mtp` is what every model here runs. |
+| coopmat1 flash-attention patches 1-3 (P-fragment hoist, query-major Psh, 32-wide subgroup) | **dropped**: `flash_attn_cm1.comp` is upstream's again (row tiling, KV rows, bias bins). The verify-token fold the fork carried as `GGML_VK_FA_QTOK_FOLD` is upstream's, on by default (`GGML_VK_FA_QTOK_FOLD_DISABLE` turns it off). |
+| delta-net concat-transpose kernel | upstream's tiled `concat_transpose` (i8/i16/i32) replaces it |
+| top-k radix kernel | upstream's `topk_radix_select` replaces it |
+| MoE vector path on UMA parts (`ggml_vk_use_mul_mat_vec_id` density gate) | dropped with upstream's simpler `ids->ne[1] <= 8` rule; discrete cards were already on it |
+| hybrid/recurrent checkpoint handling in the server (#25592) | upstream's `get_reuse` form; the fork's server changes are gone |
+| `--spec-draft-n-min-adaptive`, `accept_partial`, `test-speculative-adaptive` | gone with the adaptive patch |
+| jina-embeddings-v5-omni vision/audio in mtmd | **parked**: upstream split `clip.cpp` into `mtmd-model.cpp`; the chunked-audio (`clip.audio.n_window`) and special-token handling are not re-ported yet. Text embedding and the jina-reranker v3 path (qwen3 `rerank_doc_token`, SWA pattern, skipped lm_head) are kept, re-applied on upstream's qwen3 graph. |
+| ROCmFPx types | kept: shader registration, the q8_1 mat-vec pipelines (no row clamp) and the quantize recipes re-attached to upstream's new tables; the ROCmFPx mat-vec shaders stay on the non-hoisted path next to upstream's new K-quant hoist |
+
+Speed on a 7900 XTX, Qwen3.8-27B ROCmFP4-FAST with MTP (greedy, `--repeat 3`, host busy with other builds):
+prose 76.1 / json 106.8 t/s against 77.2 / 108.5 before, i.e. inside the noise; draft acceptance 45 / 74 %
+as before. Qwen4-35B-A3B UD-IQ4_XS decodes 76.6 / 104.4 t/s with MTP n=2: it is bound by the ~2000 small
+dispatches per token the hyper-connection graph makes, not by memory (open upstream work: #33412, #33710).
 
 ## jina-reranker-v3 / v3.5
 

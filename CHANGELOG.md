@@ -5,6 +5,18 @@ work, moved forward in maintenance rounds. Changes are grouped by date, newest
 first. The measurements behind each decision are in the README section of the
 same round.
 
+## 2026-12-06
+
+- Base moved to upstream master `7258196b` (998 commits): **Qwen4-35B-A3B** (`qwen4exp`, #33626), DFlash2
+  and LiliCorr speculative drafting, an `F8_E4M3` matmul path, the K-quant mat-vec hoist, tiled
+  `concat_transpose`, `topk_radix_select`, and a flash-attention verify-token fold that is on by default.
+- Dropped because upstream replaced them: adaptive MTP draft depth (`draft-mtp-adaptive`,
+  `--spec-draft-adaptive`), the coopmat1 flash-attention patches, the fork's concat-transpose and top-k
+  kernels, the server's hybrid-checkpoint changes.
+- Parked: jina-embeddings-v5-omni image/audio in mtmd (needs a re-port onto upstream's `mtmd-model.cpp`).
+- Speed unchanged on Qwen3.8-27B ROCmFP4-FAST (76.1 / 106.8 t/s against 77.2 / 108.5, within noise);
+  greedy output moves with the new base.
+
 ## 2026-10-31
 
 - Base moved to upstream master `0138937e` (144 commits): RMS norm with
